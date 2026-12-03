@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod app;
+mod blocklist;
 mod config;
 mod crash;
 mod fs;
@@ -45,10 +46,18 @@ fn main() -> Result<()> {
     }
     crash::install();
     if std::env::args().nth(1).as_deref() == Some("--crash-test") {
-        crash::test(std::env::args().nth(2).as_deref().unwrap_or(""));
-        // only the usage message gets here, and that's not a crash
-        crash::mark_normal_exit();
-        return Ok(());
+        let kind = std::env::args().nth(2).unwrap_or_default();
+        if kind == "ui" {
+            crash::enable_ui_test();
+        } else {
+            let file = std::env::args_os()
+                .nth(3)
+                .and_then(|file| std::path::absolute(file).ok());
+            crash::test(&kind, file.as_deref());
+            // only the usage message gets here, and that's not a crash
+            crash::mark_normal_exit();
+            return Ok(());
+        }
     }
     crash::symbolize_pending();
     if std::env::args().nth(1).as_deref() == Some("--com-test") {

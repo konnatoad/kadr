@@ -872,7 +872,16 @@ pub fn report_pending(path: &Path) -> i32 {
     };
 
     let mut full = String::new();
-    if let Some(what) = super::take_breadcrumbs() {
+    let field = |key: &str| body.lines().find_map(|line| line.strip_prefix(key));
+    let site = field("thread        : ")
+        .and_then(|value| value.split_whitespace().next()?.parse::<u32>().ok())
+        .map(|thread: u32| crate::blocklist::Site {
+            thread,
+            // this runs in the crashed process's place, so the pid is the same
+            main_thread: thread == std::process::id(),
+            in_mpv: field("faulting ip   : ").is_some_and(|value| value.contains("mpv")),
+        });
+    if let Some(what) = super::take_breadcrumbs(site) {
         full.push_str(&format!(
             "last activity : {}\n\n",
             what.replace('\n', "  —  ")

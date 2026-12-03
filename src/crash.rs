@@ -58,6 +58,24 @@ static COM_STATE: AtomicU8 = AtomicU8::new(0);
 
 static COM_TEST: AtomicBool = AtomicBool::new(false);
 
+static UI_TEST: AtomicBool = AtomicBool::new(false);
+
+static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+static UI_THREAD: std::sync::OnceLock<std::thread::ThreadId> = std::sync::OnceLock::new();
+
+static NOTES: std::sync::Mutex<std::collections::VecDeque<String>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+#[cfg(windows)]
+static OS_VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+const KEEP_NOTES: usize = 20;
+
+const KEEP_REPORTS: usize = 20;
+
+const PENDING_REPORT: &str = "pending-report.txt";
+
 #[cfg(windows)]
 static COM_LAST_ALIVE: std::sync::Mutex<&'static str> = std::sync::Mutex::new("");
 
@@ -79,52 +97,237 @@ static COM_ALIVE_SINCE: std::sync::OnceLock<std::time::Instant> = std::sync::Onc
 #[must_use = "bind to a variable (`let _crumb = …`); dropping it immediately clears the breadcrumb"]
 pub struct Breadcrumb {
     path: PathBuf,
+    file: Option<PathBuf>,
 }
 
+/// The files that have a live breadcrumb.
+static LIVE_FILES: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
 impl Breadcrumb {
+    /// Work that isn't about one file.
     pub fn new(what: impl AsRef<str>) -> Self {
+        Self::start(what.as_ref(), None)
+    }
+
+    /// Work on one file. Dying during it counts against that file (see
+    /// `blocklist`).
+    pub fn file(action: &str, path: &std::path::Path) -> Self {
+        let what = format!("{action} {}", path.display());
+        Self::start(&what, Some(("file", path)))
+    }
+
+    /// A video that stays open while mpv works on it.
+    pub fn playing(path: &std::path::Path) -> Self {
+        let what = format!("playing {}", path.display());
+        Self::start(&what, Some(("video", path)))
+    }
+
+    fn start(what: &str, file: Option<(&str, &std::path::Path)>) -> Self {
+        // a crash being reported owns the breadcrumbs now
+        if REPORTING.load(Ordering::SeqCst) {
+            return Self {
+                path: PathBuf::new(),
+                file: None,
+            };
+        }
         let id = CRUMB_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = crate::config::state_dir();
         let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join(format!("activity-{id}.txt"));
-        let _ = std::fs::write(&path, format!("{}\n{}", stamp_human(), what.as_ref()));
-        Self { path }
+        let path = dir.join(format!("activity-{}-{id}.txt", std::process::id()));
+        let mut text = format!("{}\n{what}", stamp_human());
+        let file = file.and_then(|(kind, file)| {
+            let name = file.to_str()?;
+            text.push_str(&format!("\n@{kind}\t{}\t{name}", current_thread()));
+            Some(file.to_path_buf())
+        });
+        if let Some(file) = &file {
+            let mut live = LIVE_FILES.lock().unwrap_or_else(|e| e.into_inner());
+            live.push(file.clone());
+        }
+        let _ = std::fs::write(&path, text);
+        Self { path, file }
     }
 }
 
 impl Drop for Breadcrumb {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
+        let Some(file) = &self.file else {
+            return;
+        };
+        let mut live = LIVE_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = live.iter().position(|f| f == file) {
+            live.swap_remove(i);
+        }
+        let finished = !live.contains(file);
+        drop(live);
+        if finished && !NORMAL_EXIT.load(Ordering::SeqCst) && !REPORTING.load(Ordering::SeqCst) {
+            crate::blocklist::clear_suspect(file);
+        }
     }
 }
 
-/// Delete every breadcrumb file, returning the text of the most recent one.
-fn take_breadcrumbs() -> Option<String> {
+#[cfg(windows)]
+fn current_thread() -> u32 {
+    // GetCurrentThreadId has no preconditions
+    unsafe { winapi::um::processthreadsapi::GetCurrentThreadId() }
+}
+
+#[cfg(not(windows))]
+fn current_thread() -> u32 {
+    // SAFETY: gettid has no preconditions
+    unsafe { libc::syscall(libc::SYS_gettid) as u32 }
+}
+
+/// The calling thread, as the place a crash happened.
+fn here(in_mpv: bool) -> crate::blocklist::Site {
+    let thread = current_thread();
+    #[cfg(windows)]
+    let main_thread = thread == MAIN_THREAD.load(Ordering::Relaxed);
+    #[cfg(not(windows))]
+    let main_thread = thread == std::process::id();
+    crate::blocklist::Site {
+        thread,
+        main_thread,
+        in_mpv,
+    }
+}
+
+/// The text of one breadcrumb file, split into what to show and the file it was
+/// about.
+fn split_crumb(text: &str, order: u64) -> (&str, Option<crate::blocklist::InFlight>) {
+    let Some((shown, about)) = text.split_once("\n@") else {
+        return (text, None);
+    };
+    let mut parts = about.splitn(3, '\t');
+    let kind = parts.next();
+    let thread = parts.next().and_then(|t| t.parse().ok());
+    let file = match (kind, thread, parts.next()) {
+        (Some(kind), Some(thread), Some(path)) => Some(crate::blocklist::InFlight {
+            path: path.into(),
+            thread,
+            playing: kind == "video",
+            order,
+        }),
+        _ => None,
+    };
+    (shown, file)
+}
+
+fn crumb_owner(name: &str) -> Option<u32> {
+    let rest = name.strip_prefix("activity-")?.strip_suffix(".txt")?;
+    Some(
+        rest.split_once('-')
+            .and_then(|(pid, _)| pid.parse().ok())
+            .unwrap_or(0),
+    )
+}
+
+#[cfg(windows)]
+fn process_alive(pid: u32) -> bool {
+    use winapi::um::handleapi::CloseHandle;
+    use winapi::um::minwinbase::STILL_ACTIVE;
+    use winapi::um::processthreadsapi::{GetExitCodeProcess, OpenProcess};
+    use winapi::um::winnt::PROCESS_QUERY_LIMITED_INFORMATION;
+    if pid == 0 {
+        return false;
+    }
+    // the handle is null checked and closed exactly once
+    // `code` is a valid local for the duration of the call
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let mut code = 0;
+        let ok = GetExitCodeProcess(handle, &mut code);
+        CloseHandle(handle);
+        ok != 0 && code == STILL_ACTIVE
+    }
+}
+
+#[cfg(not(windows))]
+fn process_alive(pid: u32) -> bool {
+    pid != 0 && std::path::Path::new(&format!("/proc/{pid}")).exists()
+}
+
+/// Remove this process's breadcrumbs and any dead process's, flagging the files
+/// they blame. `site` is where the crash being reported happened, if it was
+/// caught. Returns the newest breadcrumb's text.
+fn take_breadcrumbs(site: Option<crate::blocklist::Site>) -> Option<String> {
+    let me = std::process::id();
     let dir = crate::config::state_dir();
-    let mut newest: Option<(std::time::SystemTime, String)> = None;
+    let mut newest: Option<((bool, std::time::SystemTime), String)> = None;
+    let mut in_flight: std::collections::BTreeMap<u32, Vec<crate::blocklist::InFlight>> =
+        std::collections::BTreeMap::new();
+    let mut taken = Vec::new();
     let entries = std::fs::read_dir(&dir).ok()?;
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if !(name.starts_with("activity-") && name.ends_with(".txt")) {
+        let Some(owner) = crumb_owner(&name) else {
+            continue;
+        };
+        let mine = owner == me;
+        if !mine && process_alive(owner) {
             continue;
         }
         let when = entry
             .metadata()
             .and_then(|m| m.modified())
             .unwrap_or(std::time::UNIX_EPOCH);
+        let order = name
+            .trim_end_matches(".txt")
+            .rsplit('-')
+            .next()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0);
         let text = std::fs::read_to_string(entry.path()).unwrap_or_default();
-        let _ = std::fs::remove_file(entry.path());
-        if newest.as_ref().is_none_or(|(t, _)| when >= *t) {
-            newest = Some((when, text));
+        taken.push(entry.path());
+        let (shown, file) = split_crumb(&text, order);
+        if let Some(file) = file {
+            in_flight.entry(owner).or_default().push(file);
+        }
+        if newest.as_ref().is_none_or(|(key, _)| (mine, when) >= *key) {
+            newest = Some(((mine, when), shown.to_string()));
         }
     }
-    newest.map(|(_, text)| text)
+    let mut skipped = Vec::new();
+    for (owner, files) in in_flight {
+        // a crash from an earlier run is recognised by its thread
+        let site = site.filter(|s| owner == me || files.iter().any(|f| f.thread == s.thread));
+        skipped.extend(crate::blocklist::blame(&files, site));
+    }
+    for path in taken {
+        let _ = std::fs::remove_file(path);
+    }
+    newest.map(|(_, mut text)| {
+        for path in skipped {
+            text.push_str(&format!("\nkadr will skip from now on: {}", path.display()));
+        }
+        text
+    })
+}
+
+fn clear_own_breadcrumbs() {
+    let me = std::process::id();
+    let Ok(entries) = std::fs::read_dir(crate::config::state_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if crumb_owner(&entry.file_name().to_string_lossy()) == Some(me) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// Install the panic hook and (on Windows) the unhandled-exception filter.
 /// Call this as the very first thing in `main()`.
 pub fn install() {
+    let _ = STARTED.set(std::time::Instant::now());
+    let _ = UI_THREAD.set(std::thread::current().id());
+    #[cfg(windows)]
+    remember_os_version();
     #[cfg(windows)]
     remember_main_thread();
     #[cfg(windows)]
@@ -140,31 +343,33 @@ pub fn install() {
 
     // A leftover breadcrumb means the last run died in a way neither hook can
     // catch. Report it before arming anything for this run.
-    if let Some(activity) = take_breadcrumbs() {
+    if let Some(activity) = take_breadcrumbs(None) {
         let (when, what) = activity.split_once('\n').unwrap_or(("", activity.as_str()));
         let when = when.trim();
         let what = what.trim();
-        show_popup(
-            "kadr — previous session ended unexpectedly",
+        write_log(
+            env!("CARGO_PKG_VERSION"),
+            "kadr closed without warning last time.",
             &format!(
-                "Last time, kadr closed with no warning while:\n\n\
-                 {what}\n\n\
-                 (started {when})\n\n\
-                 This is almost always a corrupt or unsupported file — most \
-                 often one claiming impossible dimensions, which runs the \
-                 machine out of memory. The same file will do it every time."
+                "kind          : kadr ended without reaching any crash handler\n\
+                 last activity : {when}  —  {what}\n\n\
+                 Usual causes: the machine ran out of memory, kadr was force-closed,\n\
+                 or Windows shut down. If it happens again with the same file, that\n\
+                 file is the likely cause."
             ),
         );
     }
+    prune_reports();
 
     std::panic::set_hook(Box::new(move |info| {
-        let (short, full) = format_panic(info);
+        let (short, summary, trace) = format_panic(info);
         // Still print — helps when a console *is* attached (debug builds).
-        eprintln!("\n=== kadr panic ===\n{full}\n");
+        eprintln!("\n=== kadr panic ===\n{summary}\n\n{trace}\n");
         report(
             "kadr stopped because of an internal error (panic).",
             &short,
-            &full,
+            &summary,
+            &trace,
             101,
         );
     }));
@@ -205,8 +410,13 @@ fn pin_shell_modules() {
     }
 }
 
-pub fn test(kind: &str) {
-    let _crumb = Breadcrumb::new(format!("crash test: {kind}"));
+/// `file`, if given, is treated as the file being worked on when it dies.
+pub fn test(kind: &str, file: Option<&std::path::Path>) {
+    let what = format!("crash test: {kind}");
+    let _crumb = match file {
+        Some(file) => Breadcrumb::file(&what, file),
+        None => Breadcrumb::new(&what),
+    };
     match kind {
         "panic" => panic!("crash test"),
         "native" => raise_test_exception(),
@@ -221,7 +431,7 @@ pub fn test(kind: &str) {
         "hard" => std::process::abort(),
         _ => show_popup(
             "kadr — crash test",
-            "Usage: kadr --crash-test panic | native | exit | hard",
+            "Usage: kadr --crash-test panic | native | exit | hard [file], or ui",
         ),
     }
 }
@@ -271,6 +481,7 @@ pub use linux::reassert;
 /// close was expected instead of logging a normal quit as a crash.
 pub fn mark_normal_exit() {
     NORMAL_EXIT.store(true, Ordering::SeqCst);
+    clear_own_breadcrumbs();
 }
 
 fn install_exit_hook() {
@@ -286,39 +497,34 @@ fn install_exit_hook() {
 /// exception, so neither other hook ever sees it. No stack trace is possible
 /// here, but it beats the process just vanishing.
 extern "C" fn on_process_exit() {
-    if NORMAL_EXIT.load(Ordering::SeqCst) || REPORTING.load(Ordering::SeqCst) {
+    if NORMAL_EXIT.load(Ordering::SeqCst) {
+        clear_own_breadcrumbs();
         return;
     }
-    let crumb = take_breadcrumbs();
-    #[cfg(windows)]
-    let kind = "kind          : process exited via exit(), not a panic or Windows exception\n";
-    #[cfg(not(windows))]
-    let kind = "kind          : process exited via exit(), not a panic or crash signal\n";
-    let mut full = String::from(kind);
-    if let Some(what) = &crumb {
-        full.push_str(&format!(
-            "last activity : {}\n",
-            what.replace('\n', "  —  ")
-        ));
+    if REPORTING.swap(true, Ordering::SeqCst) {
+        return;
     }
-    full.push('\n');
-    full.push_str(&capture_stack());
-    full.push('\n');
-    full.push_str(&dll_history());
-    full.push('\n');
-    full.push_str(&loaded_modules());
-    write_log(
-        env!("CARGO_PKG_VERSION"),
-        "kadr exited unexpectedly.",
-        &full,
-    );
+    let crumb = take_breadcrumbs(Some(here(false)));
+    #[cfg(windows)]
+    let kind = "kind          : process exited via exit(), not a panic or Windows exception";
+    #[cfg(not(windows))]
+    let kind = "kind          : process exited via exit(), not a panic or crash signal";
+    let full = compose(kind, crumb.as_deref(), &capture_stack());
+    let headline = "kadr exited unexpectedly.";
+    let saved = write_log(env!("CARGO_PKG_VERSION"), headline, &full);
+    let mut text = String::from(headline);
+    match &saved {
+        Some(path) => text.push_str(&format!("\n\nFull crash report:\n{}", path.display())),
+        None => text.push_str("\n\n(could not write a crash log)"),
+    }
+    show_popup("kadr — crash report", &text);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Panic path
 // ─────────────────────────────────────────────────────────────────────────────
 
-fn format_panic(info: &std::panic::PanicHookInfo<'_>) -> (String, String) {
+fn format_panic(info: &std::panic::PanicHookInfo<'_>) -> (String, String, String) {
     let payload = info.payload();
     let msg = payload
         .downcast_ref::<&str>()
@@ -334,21 +540,23 @@ fn format_panic(info: &std::panic::PanicHookInfo<'_>) -> (String, String) {
     let thread = std::thread::current();
     let thread = thread.name().unwrap_or("<unnamed>").to_string();
 
-    // `force_capture` works even without RUST_BACKTRACE=1. Symbol quality
-    // depends on the build (release is `strip = "symbols"`), but the frame
-    // addresses are always there.
-    let backtrace = std::backtrace::Backtrace::force_capture();
-    let stack = capture_stack();
+    // `force_capture` works even without RUST_BACKTRACE=1.
+    let backtrace = std::backtrace::Backtrace::force_capture().to_string();
+    let trace = if backtrace.contains("kadr::") {
+        format!("---- backtrace ----\n{backtrace}")
+    } else {
+        capture_stack()
+    };
 
     let short = format!("{msg}\n\nat {location}\nthread: {thread}");
-    let full = format!(
+    let summary = format!(
         "kind          : Rust panic\n\
          message       : {msg}\n\
          location      : {location}\n\
-         thread        : {thread}\n\
-         \n---- backtrace ----\n{backtrace}\n\n{stack}"
+         thread        : {}",
+        thread_label()
     );
-    (short, full)
+    (short, summary, trace)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -432,11 +640,17 @@ unsafe extern "system" fn seh_filter(info: *mut winapi::um::winnt::EXCEPTION_POI
         let name = exception_name(code);
         let module = module_for(addr);
 
-        let stack = capture_stack();
+        let mut trace = stack_from(addr);
+        #[cfg(target_arch = "x86_64")]
+        if !info.is_null() && !(*info).ContextRecord.is_null() {
+            trace.push('\n');
+            trace.push_str(&registers(&*(*info).ContextRecord));
+        }
 
-        let modules = loaded_modules();
-        let history = dll_history();
-        let crumb = take_breadcrumbs();
+        let in_mpv = module
+            .as_ref()
+            .is_some_and(|(m, _)| m.to_ascii_lowercase().contains("mpv"));
+        let crumb = take_breadcrumbs(Some(here(in_mpv)));
 
         let mut short = String::new();
         let _ = write!(short, "{name}");
@@ -455,7 +669,13 @@ unsafe extern "system" fn seh_filter(info: *mut winapi::um::winnt::EXCEPTION_POI
         let mut full = String::with_capacity(4096);
         let _ = writeln!(full, "kind          : Windows structured exception");
         let _ = writeln!(full, "exception     : {name} (0x{code:08X})");
-        let _ = writeln!(full, "thread id     : {}", GetCurrentThreadId());
+        let thread = GetCurrentThreadId();
+        let role = if thread == MAIN_THREAD.load(Ordering::Relaxed) {
+            "ui"
+        } else {
+            "worker"
+        };
+        let _ = writeln!(full, "thread        : {role} (id {thread})");
         if let Some(kind) = av_kind {
             let _ = writeln!(full, "invalid access: {kind} 0x{av_addr:016X}");
             match module_for(av_addr) {
@@ -475,15 +695,7 @@ unsafe extern "system" fn seh_filter(info: *mut winapi::um::winnt::EXCEPTION_POI
                 let _ = writeln!(full, "faulting ip   : 0x{addr:016X}  (unknown module)");
             }
         }
-        if let Some(what) = &crumb {
-            let _ = writeln!(full, "last activity : {}", what.replace('\n', "  —  "));
-        }
-        let _ = writeln!(full);
-        let _ = write!(full, "{stack}");
-        let _ = writeln!(full);
-        let _ = write!(full, "{history}");
-        let _ = writeln!(full);
-        let _ = write!(full, "{modules}");
+        let full = compose(&full, crumb.as_deref(), &trace);
 
         let saved = write_log(env!("CARGO_PKG_VERSION"), headline, &full);
         let mut text = format!("{headline}\n\n{short}");
@@ -495,6 +707,37 @@ unsafe extern "system" fn seh_filter(info: *mut winapi::um::winnt::EXCEPTION_POI
 
         hard_exit(code.max(1));
     }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn registers(c: &winapi::um::winnt::CONTEXT) -> String {
+    let all = [
+        ("rax", c.Rax),
+        ("rbx", c.Rbx),
+        ("rcx", c.Rcx),
+        ("rdx", c.Rdx),
+        ("rsi", c.Rsi),
+        ("rdi", c.Rdi),
+        ("rbp", c.Rbp),
+        ("rsp", c.Rsp),
+        ("r8 ", c.R8),
+        ("r9 ", c.R9),
+        ("r10", c.R10),
+        ("r11", c.R11),
+        ("r12", c.R12),
+        ("r13", c.R13),
+        ("r14", c.R14),
+        ("r15", c.R15),
+        ("rip", c.Rip),
+    ];
+    let mut out = String::from("---- registers ----\n");
+    for row in all.chunks(2) {
+        for (name, value) in row {
+            out.push_str(&format!("  {name} 0x{value:016X}"));
+        }
+        out.push('\n');
+    }
+    out
 }
 
 /// Human name for a Windows exception / NTSTATUS code.
@@ -652,6 +895,11 @@ use linux::loaded_modules;
 
 #[cfg(windows)]
 fn capture_stack() -> String {
+    stack_from(0)
+}
+
+#[cfg(windows)]
+fn stack_from(fault: usize) -> String {
     use std::fmt::Write as _;
     let mut frames: [*mut core::ffi::c_void; 62] = [core::ptr::null_mut(); 62];
     // `frames` is a writable buffer of the length passed
@@ -664,9 +912,16 @@ fn capture_stack() -> String {
             core::ptr::null_mut(),
         )
     } as usize;
+    let all = &frames[..n.min(frames.len())];
+    let start = all.iter().position(|f| *f as usize == fault).unwrap_or(0);
+    let shown = &all[start..];
     let mut stack = String::new();
-    let _ = writeln!(stack, "---- stack ({n} frames, return addresses) ----");
-    stack.push_str(&frames_text(&frames[..n.min(frames.len())], "   "));
+    let _ = writeln!(
+        stack,
+        "---- stack ({} frames, return addresses) ----",
+        shown.len()
+    );
+    stack.push_str(&frames_text(shown, "   "));
     stack
 }
 
@@ -1052,10 +1307,7 @@ pub fn symbolize_pending() {
         return;
     };
     for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        let report = name.starts_with("crash-") || name.starts_with("diag-");
-        if !report || !name.ends_with(".log") || name.ends_with(".sym.log") {
+        if !is_report(&entry.file_name().to_string_lossy()) {
             continue;
         }
         let newer = entry
@@ -1165,21 +1417,19 @@ pub fn com_check(_label: &'static str) {}
 
 #[cfg(windows)]
 fn write_com_diag(last: &str, label: &str, hr: i32, kind: u32, qualifier: u32) {
-    let mut full = String::from(
-        "kind          : COM was shut down on the UI thread (kadr kept running)\n",
-    );
-    full.push_str(&format!("alive at      : {last}\n"));
-    full.push_str(&format!("dead at       : {label}\n"));
-    full.push_str(&format!(
-        "apartment     : hr=0x{:08X} type={kind} qualifier={qualifier}\n",
+    let kind = if kind == u32::MAX {
+        String::from("none")
+    } else {
+        kind.to_string()
+    };
+    let summary = format!(
+        "kind          : COM was shut down on the UI thread (kadr kept running)\n\
+         alive at      : {last}\n\
+         dead at       : {label}\n\
+         apartment     : hr=0x{:08X} type={kind} qualifier={qualifier}",
         hr as u32
-    ));
-    full.push('\n');
-    full.push_str(&capture_stack());
-    full.push('\n');
-    full.push_str(&dll_history());
-    full.push('\n');
-    full.push_str(&loaded_modules());
+    );
+    let full = compose(&summary, None, &capture_stack());
     write_report(
         "diag",
         "diagnostic report",
@@ -1189,29 +1439,203 @@ fn write_com_diag(last: &str, label: &str, hr: i32, kind: u32, qualifier: u32) {
     );
 }
 
+pub fn note(what: impl AsRef<str>) {
+    let line = format!("{}  [{}]  {}", stamp_human(), thread_label(), what.as_ref());
+    if let Ok(mut notes) = NOTES.lock() {
+        if notes.len() >= KEEP_NOTES {
+            notes.pop_front();
+        }
+        notes.push_back(line);
+    }
+}
+
+fn thread_label() -> String {
+    let current = std::thread::current();
+    if UI_THREAD.get() == Some(&current.id()) {
+        return String::from("ui");
+    }
+    match current.name() {
+        Some(name) => name.to_string(),
+        None => format!("{:?}", current.id()),
+    }
+}
+
+fn activity() -> String {
+    match NOTES.try_lock() {
+        Ok(notes) if !notes.is_empty() => {
+            let mut out = String::from("---- activity (oldest first) ----");
+            for line in notes.iter() {
+                out.push_str("\n  ");
+                out.push_str(line);
+            }
+            out
+        }
+        _ => String::new(),
+    }
+}
+
+fn context() -> String {
+    let mut out = String::from("---- context ----");
+    if let Some(started) = STARTED.get() {
+        let secs = started.elapsed().as_secs();
+        out.push_str(&format!(
+            "\nuptime        : {}h {:02}m {:02}s",
+            secs / 3600,
+            secs / 60 % 60,
+            secs % 60
+        ));
+    }
+    out.push_str(&system_info());
+    out
+}
+
+#[cfg(windows)]
+fn remember_os_version() {
+    use winapi::um::winnt::OSVERSIONINFOW;
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn RtlGetVersion(info: *mut OSVERSIONINFOW) -> i32;
+    }
+    // `info` is zeroed plain data with its size set as the api requires
+    // and is only read after the call reports success
+    unsafe {
+        let mut info: OSVERSIONINFOW = core::mem::zeroed();
+        info.dwOSVersionInfoSize = core::mem::size_of::<OSVERSIONINFOW>() as u32;
+        if RtlGetVersion(&mut info) == 0 {
+            let _ = OS_VERSION.set(format!(
+                "{}.{} build {}",
+                info.dwMajorVersion, info.dwMinorVersion, info.dwBuildNumber
+            ));
+        }
+    }
+}
+
+#[cfg(windows)]
+fn system_info() -> String {
+    use winapi::um::processthreadsapi::GetCurrentProcess;
+    use winapi::um::psapi::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use winapi::um::sysinfoapi::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    const MB: u64 = 1024 * 1024;
+    let mut out = String::new();
+    if let Some(version) = OS_VERSION.get() {
+        out.push_str(&format!("\nwindows       : {version}"));
+    }
+    // both structs are zeroed plain data with their sizes set
+    // and are only read after the matching call reports success
+    unsafe {
+        let mut process: PROCESS_MEMORY_COUNTERS = core::mem::zeroed();
+        let size = core::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        if GetProcessMemoryInfo(GetCurrentProcess(), &mut process, size) != 0 {
+            out.push_str(&format!(
+                "\nkadr memory   : {} MB (peak {} MB)",
+                process.WorkingSetSize as u64 / MB,
+                process.PeakWorkingSetSize as u64 / MB
+            ));
+        }
+        let mut system: MEMORYSTATUSEX = core::mem::zeroed();
+        system.dwLength = core::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        if GlobalMemoryStatusEx(&mut system) != 0 {
+            out.push_str(&format!(
+                "\nsystem memory : {} MB free of {} MB",
+                system.ullAvailPhys / MB,
+                system.ullTotalPhys / MB
+            ));
+        }
+    }
+    out
+}
+
+#[cfg(not(windows))]
+fn system_info() -> String {
+    String::new()
+}
+
+fn compose(summary: &str, crumb: Option<&str>, trace: &str) -> String {
+    let mut head = summary.trim_end().to_string();
+    if let Some(what) = crumb {
+        head.push_str(&format!(
+            "\nlast activity : {}",
+            what.replace('\n', "  —  ")
+        ));
+    }
+    [
+        head,
+        context(),
+        trace.to_string(),
+        activity(),
+        dll_history(),
+        loaded_modules(),
+    ]
+    .iter()
+    .map(|section| section.trim_end())
+    .filter(|section| !section.is_empty())
+    .collect::<Vec<_>>()
+    .join("\n\n")
+}
+
+fn is_report(name: &str) -> bool {
+    (name.starts_with("crash-") || name.starts_with("diag-"))
+        && name.ends_with(".log")
+        && !name.ends_with(".sym.log")
+}
+
+fn prune_reports() {
+    let Ok(entries) = std::fs::read_dir(crate::config::state_dir()) else {
+        return;
+    };
+    let mut reports: Vec<(std::time::SystemTime, PathBuf)> = entries
+        .flatten()
+        .filter(|e| is_report(&e.file_name().to_string_lossy()))
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    reports.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, path) in reports.into_iter().skip(KEEP_REPORTS) {
+        let _ = std::fs::remove_file(path.with_extension("sym.log"));
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+pub fn take_pending_report() -> Option<PathBuf> {
+    let dir = crate::config::state_dir();
+    let marker = dir.join(PENDING_REPORT);
+    let name = std::fs::read_to_string(&marker).ok()?;
+    let _ = std::fs::remove_file(&marker);
+    let log = dir.join(name.trim());
+    [log.with_extension("sym.log"), log]
+        .into_iter()
+        .find(|p| p.is_file())
+}
+
+pub fn enable_ui_test() {
+    UI_TEST.store(true, Ordering::Relaxed);
+}
+
+pub fn ui_test_tick() -> bool {
+    if !UI_TEST.load(Ordering::Relaxed) {
+        return false;
+    }
+    if STARTED.get().is_some_and(|t| t.elapsed().as_secs() >= 5) {
+        note("crash test: ui");
+        raise_test_exception();
+    }
+    true
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Shared reporter
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// `headline` — one plain-language line. `short` — reason for the message box.
 /// `full` — everything, written to the crash log. Never returns.
-fn report(headline: &str, short: &str, full: &str, exit_code: u32) -> ! {
+fn report(headline: &str, short: &str, summary: &str, trace: &str, exit_code: u32) -> ! {
     if REPORTING.swap(true, Ordering::SeqCst) {
         // A crash is already being reported (e.g. the panic hook fired, then
         // `panic = "abort"` re-entered us as a structured exception). Leave
         // now without a second dialog.
         hard_exit(exit_code);
     }
-    let crumb = take_breadcrumbs();
-
-    let mut full = full.to_string();
-    if let Some(what) = &crumb {
-        full = format!("last activity : {}\n\n{full}", what.replace('\n', "  —  "));
-    }
-    full.push_str("\n\n");
-    full.push_str(&dll_history());
-    full.push('\n');
-    full.push_str(&loaded_modules());
+    let crumb = take_breadcrumbs(Some(here(false)));
+    let full = compose(summary, crumb.as_deref(), trace);
 
     let version = env!("CARGO_PKG_VERSION");
     let saved = write_log(version, headline, &full);
@@ -1239,7 +1663,15 @@ fn write_report(
     headline: &str,
     full: &str,
 ) -> Option<std::path::PathBuf> {
-    write_report_at(prefix, title, version, &build_id(), now_parts(), headline, full)
+    write_report_at(
+        prefix,
+        title,
+        version,
+        &build_id(),
+        now_parts(),
+        headline,
+        full,
+    )
 }
 
 /// [`write_report`] for a crash that happened earlier, in a kadr that may have
@@ -1269,6 +1701,9 @@ fn write_report_at(
     );
 
     std::fs::write(&path, contents).ok()?;
+    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        let _ = std::fs::write(dir.join(PENDING_REPORT), name);
+    }
     Some(path)
 }
 

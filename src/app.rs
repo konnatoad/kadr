@@ -22,6 +22,7 @@ use crate::slideshow::engine::{SlideshowEngine, TickResult};
 use crate::slideshow::lua_script::LuaSlideshowScript;
 use crate::slideshow::lua_script::SlideContext;
 use crate::ui::combine_dialog::{CombineAction, CombineDialog};
+use crate::ui::crash_report::CrashReportDialog;
 use crate::ui::folders_dialog::{FoldersAction, FoldersDialog};
 use crate::ui::lua_editor::{LuaEditor, LuaEditorAction};
 use crate::ui::settings_dialog::{SettingsAction, SettingsDialog};
@@ -71,6 +72,11 @@ pub struct KadrApp {
     folder_load_total: Arc<AtomicUsize>,
     folder_load_cancel: Arc<AtomicBool>,
     folder_loading: bool,
+    crash_report: CrashReportDialog,
+    noted_state: [bool; 5],
+    /// Held from handing an image to the GPU until the next frame, so a file
+    /// that crashes the upload is blamed for it. With the frame it was set in.
+    showing: Vec<(u64, crate::crash::Breadcrumb)>,
     settings_dialog: SettingsDialog,
     lua_editor: LuaEditor,
     loading: Arc<Mutex<Option<LoadResult>>>,
@@ -129,6 +135,8 @@ struct FolderLoadResult {
     folders: Vec<PathBuf>,
     start_file: Option<PathBuf>,
     cancelled: bool,
+    /// Files left out because they crashed kadr before.
+    skipped: usize,
 }
 
 impl KadrApp {
@@ -160,6 +168,9 @@ impl KadrApp {
             folder_load_total: Arc::new(AtomicUsize::new(0)),
             folder_load_cancel: Arc::new(AtomicBool::new(false)),
             folder_loading: false,
+            crash_report: CrashReportDialog::new(crate::crash::take_pending_report()),
+            noted_state: [false; 5],
+            showing: Vec::new(),
             settings_dialog: SettingsDialog {
                 show_thumbnails: config.show_thumbnails,
                 scan_subfolders: config.scan_subfolders,
@@ -227,8 +238,17 @@ impl KadrApp {
 
     fn open_paths(&mut self, paths: Vec<PathBuf>) {
         if self.folder_loading {
+            crate::crash::note("open ignored: a folder is still loading");
             return;
         }
+        crate::crash::note(format!(
+            "open {} path(s), first: {}",
+            paths.len(),
+            paths
+                .first()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default()
+        ));
 
         self.folder_load_progress.store(0, Ordering::Relaxed);
         self.folder_load_total.store(0, Ordering::Relaxed);
@@ -272,6 +292,7 @@ impl KadrApp {
                         folders: Vec::new(),
                         start_file: None,
                         cancelled: true,
+                        skipped: 0,
                     });
                     ctx.request_repaint();
                     return;
@@ -289,6 +310,7 @@ impl KadrApp {
                         folders: Vec::new(),
                         start_file: None,
                         cancelled: true,
+                        skipped: 0,
                     });
                     ctx.request_repaint();
                     return;
@@ -301,6 +323,9 @@ impl KadrApp {
 
             entries.sort_by(|a, b| a.path.cmp(&b.path));
             entries.dedup_by(|a, b| a.path == b.path);
+            let found = entries.len();
+            entries.retain(|e| !crate::blocklist::is_blocked(&e.path));
+            let skipped = found - entries.len();
             sort_entries(&mut entries, &sort_mode);
 
             *result_slot.lock().unwrap() = Some(FolderLoadResult {
@@ -308,6 +333,7 @@ impl KadrApp {
                 folders,
                 start_file,
                 cancelled: false,
+                skipped,
             });
             ctx.request_repaint();
         });
@@ -355,6 +381,10 @@ impl KadrApp {
         if self.entries[index].media_type == MediaType::Video {
             return;
         }
+        // a suspect is only decoded when it's actually opened
+        if crate::blocklist::is_suspect(&self.entries[index].path) {
+            return;
+        }
 
         let path = self.entries[index].path.clone();
         let slot = Arc::clone(&self.preload_loading);
@@ -366,7 +396,7 @@ impl KadrApp {
 
         thread::spawn(move || {
             crate::crash::guard_thread_stack();
-            let _crumb = crate::crash::Breadcrumb::new(format!("preloading {}", path.display()));
+            let _crumb = crate::crash::Breadcrumb::file("preloading", &path);
             if let Ok(img) = LoadedImage::load(&path) {
                 let result = LoadResult {
                     index: expected,
@@ -384,9 +414,10 @@ impl KadrApp {
             return;
         }
         let entry = &self.entries[self.current_index];
+        crate::crash::note(format!("show {}", entry.path.display()));
         if entry.media_type == MediaType::Video {
             let path = entry.path.clone();
-            let _crumb = crate::crash::Breadcrumb::new(format!("opening video {}", path.display()));
+            let _crumb = crate::crash::Breadcrumb::file("opening video", &path);
             match VideoContext::new(&path, self.egui_ctx.clone(), self.config.loop_videos) {
                 Ok(ctx) => {
                     ctx.set_volume(self.video_volume);
@@ -419,7 +450,7 @@ impl KadrApp {
             // If the process dies hard inside a decoder (an allocation abort on
             // a corrupt header, a stack overflow) neither the panic hook nor the
             // exception filter runs — this note on disk is what survives.
-            let _crumb = crate::crash::Breadcrumb::new(format!("opening {}", path.display()));
+            let _crumb = crate::crash::Breadcrumb::file("opening", &path);
 
             if is_jpeg {
                 // ── Single-pass JPEG load ─────────────────────────────────
@@ -503,7 +534,7 @@ impl KadrApp {
             return;
         }
         let entry = &self.entries[index];
-        if entry.media_type == MediaType::Video {
+        if entry.media_type == MediaType::Video || crate::blocklist::is_suspect(&entry.path) {
             return;
         }
         let path = entry.path.clone();
@@ -511,6 +542,7 @@ impl KadrApp {
         let egui_ctx = self.egui_ctx.clone();
         self.thumb_pending.insert(index);
         rayon::spawn(move || {
+            let _crumb = crate::crash::Breadcrumb::file("thumbnail", &path);
             let is_jpeg = matches!(
                 path.extension()
                     .and_then(|e| e.to_str())
@@ -561,6 +593,15 @@ impl KadrApp {
             .iter()
             .position(|e| e.path == current_path)
             .unwrap_or(0);
+    }
+
+    fn mark_showing(&mut self, index: usize, ctx: &egui::Context) {
+        if let Some(entry) = self.entries.get(index) {
+            let crumb = crate::crash::Breadcrumb::file("displaying", &entry.path);
+            self.showing.push((ctx.cumulative_frame_nr(), crumb));
+            // the next frame clears it, so make sure there is one
+            ctx.request_repaint();
+        }
     }
 
     fn set_status(&mut self, msg: impl Into<String>) {
@@ -803,12 +844,13 @@ impl KadrApp {
             return;
         }
         let path = self.entries[self.current_index].path.clone();
+        crate::crash::note(format!("rotate {}", path.display()));
         let index = self.current_index;
         let result_slot = Arc::clone(&self.transform_result);
         let ctx = self.egui_ctx.clone();
         thread::spawn(move || {
             crate::crash::guard_thread_stack();
-            let _crumb = crate::crash::Breadcrumb::new(format!("rotating {}", path.display()));
+            let _crumb = crate::crash::Breadcrumb::file("rotating", &path);
             let res = LoadedImage::load(&path)
                 .and_then(|img| save_image(&apply_rotation(img.image, degrees), &path))
                 .map(|_| index)
@@ -823,12 +865,13 @@ impl KadrApp {
             return;
         }
         let path = self.entries[self.current_index].path.clone();
+        crate::crash::note(format!("flip {}", path.display()));
         let index = self.current_index;
         let result_slot = Arc::clone(&self.transform_result);
         let ctx = self.egui_ctx.clone();
         thread::spawn(move || {
             crate::crash::guard_thread_stack();
-            let _crumb = crate::crash::Breadcrumb::new(format!("flipping {}", path.display()));
+            let _crumb = crate::crash::Breadcrumb::file("flipping", &path);
             let res = LoadedImage::load(&path)
                 .and_then(|img| {
                     let flipped = if horizontal {
@@ -863,6 +906,7 @@ impl KadrApp {
         if self.pending_pick.is_some() {
             return;
         }
+        crate::crash::note("file dialog opened");
         let (tx, rx) = channel();
         let run = move || {
             crate::crash::com_check("before file dialog");
@@ -897,6 +941,29 @@ impl KadrApp {
         self.pending_pick = Some((kind, rx));
     }
 
+    fn note_state_changes(&mut self) {
+        let now = [
+            self.fullscreen,
+            self.slideshow.active,
+            self.settings_dialog.open,
+            self.combine_dialog.open,
+            self.folders_dialog.open,
+        ];
+        let names = [
+            "fullscreen",
+            "slideshow",
+            "settings dialog",
+            "combine dialog",
+            "folders dialog",
+        ];
+        for ((name, new), old) in names.iter().zip(now).zip(self.noted_state) {
+            if new != old {
+                crate::crash::note(format!("{name} {}", if new { "on" } else { "off" }));
+            }
+        }
+        self.noted_state = now;
+    }
+
     fn poll_pick(&mut self, ctx: &egui::Context) {
         let Some((kind, rx)) = &self.pending_pick else {
             return;
@@ -927,6 +994,13 @@ impl eframe::App for KadrApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         crate::crash::com_check("frame start");
         let ctx = ui.ctx().clone();
+        // whatever an earlier frame uploaded made it to the screen
+        let frame = ctx.cumulative_frame_nr();
+        self.showing.retain(|(set_in, _)| *set_in >= frame);
+        if crate::crash::ui_test_tick() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        }
+        self.note_state_changes();
         self.poll_pick(&ctx);
 
         // Force window onto the preferred monitor using physical-pixel SetWindowPos.
@@ -992,6 +1066,7 @@ impl eframe::App for KadrApp {
                 let tex =
                     ctx.load_texture("current_image", color_img, egui::TextureOptions::LINEAR);
                 self.current_texture = Some(tex);
+                self.mark_showing(self.current_index, &ctx);
                 // Immediately start preloading the next image (always,
                 // not just during slideshows — makes manual navigation instant too).
                 if !self.entries.is_empty() {
@@ -1012,6 +1087,7 @@ impl eframe::App for KadrApp {
         {
             let tex = ctx.load_texture("preload_image", color_img, egui::TextureOptions::LINEAR);
             self.preload_texture = Some(tex);
+            self.mark_showing(result.index, &ctx);
         }
 
         // Poll background rotate/flip result
@@ -1173,9 +1249,16 @@ impl eframe::App for KadrApp {
         }
 
         // Keyboard
-        if !self.settings_dialog.open && !self.combine_dialog.open && !self.folder_loading {
+        if !self.settings_dialog.open
+            && !self.combine_dialog.open
+            && !self.folder_loading
+            && !self.crash_report.is_open()
+        {
             self.handle_keyboard(&ctx);
+            self.note_state_changes();
         }
+
+        self.crash_report.show(&ctx);
 
         // Drag-and-drop
         let dropped: Vec<PathBuf> = ctx.input(|i| {
@@ -1197,6 +1280,11 @@ impl eframe::App for KadrApp {
                 .and_then(|mut slot| slot.take());
             if let Some(result) = finished {
                 self.folder_loading = false;
+                crate::crash::note(if result.cancelled {
+                    String::from("folder load cancelled")
+                } else {
+                    format!("folder load done: {} files", result.entries.len())
+                });
                 if !result.cancelled {
                     self.entries = result.entries;
                     self.current_index = result
@@ -1212,6 +1300,12 @@ impl eframe::App for KadrApp {
                     self.video_texture = None;
                     self.config.last_paths = result.folders;
                     self.load_current_image();
+                    if result.skipped > 0 {
+                        self.set_error_status(format!(
+                            "Skipped {} file(s) that crashed kadr (see Settings)",
+                            result.skipped
+                        ));
+                    }
                 }
             } else {
                 let done = self.folder_load_progress.load(Ordering::Relaxed);
@@ -1641,6 +1735,7 @@ impl eframe::App for KadrApp {
                 self.start_pick(PickKind::CombineDest);
             }
             CombineAction::Run { sources, dest } => {
+                crate::crash::note(format!("combine {} folder(s)", sources.len()));
                 let total = count_images(&sources);
                 self.combine_dialog.total = total;
                 self.combine_dialog.progress = Arc::new(AtomicUsize::new(0));
@@ -1713,6 +1808,7 @@ impl eframe::App for KadrApp {
         let settings_action = self.settings_dialog.show(&ctx, &mut self.config.keybinds);
         match settings_action {
             SettingsAction::Save | SettingsAction::Close => {
+                crate::crash::note("settings applied");
                 // Detect scan-related changes before overwriting config
                 let needs_rescan = self.settings_dialog.scan_subfolders
                     != self.config.scan_subfolders
@@ -1772,6 +1868,11 @@ impl eframe::App for KadrApp {
                 self.settings_dialog.open = false;
             }
             SettingsAction::None => {}
+        }
+        // an unblocked file should show up again
+        if std::mem::take(&mut self.settings_dialog.unblocked) && !self.config.last_paths.is_empty()
+        {
+            self.open_paths(self.config.last_paths.clone());
         }
         crate::crash::com_check("frame end");
     }

@@ -54,6 +54,7 @@ winapi = { version = "0.3", features = [
   "dbghelp",
   "combaseapi",
   "objidlbase",
+  "handleapi",
 ] }
 
 [target.'cfg(not(windows))'.dependencies]

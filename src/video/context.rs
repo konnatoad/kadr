@@ -27,6 +27,9 @@ pub struct VideoContext {
     pub height: u32,
     /// Monotonic instant of the last successful render, used for FPS limiting.
     pub last_render: Option<Instant>,
+    /// Blames this video if mpv takes kadr down while it's open. Dropped after
+    /// `drop` has torn mpv down.
+    _playing: crate::crash::Breadcrumb,
 }
 
 // SAFETY: VideoContext is only ever used from the main thread.
@@ -43,6 +46,7 @@ impl VideoContext {
             .to_str()
             .ok_or_else(|| anyhow::anyhow!("video path is not valid UTF-8"))?;
 
+        let playing = crate::crash::Breadcrumb::playing(path);
         crate::crash::com_check("before mpv create");
         unsafe {
             // ── Create and initialise mpv ─────────────────────────────────────
@@ -114,6 +118,7 @@ impl VideoContext {
                 width: 0,
                 height: 0,
                 last_render: None,
+                _playing: playing,
             };
             ctx.set_loop(loop_playback);
             Ok(ctx)

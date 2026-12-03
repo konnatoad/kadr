@@ -32,6 +32,9 @@ pub struct SettingsDialog {
 
     pub open_lua_editor: bool,
 
+    /// Set when a blocked file was let back in, so the app can rescan.
+    pub unblocked: bool,
+
     #[cfg(windows)]
     pub monitors: Vec<crate::monitor::MonitorInfo>,
 }
@@ -67,6 +70,7 @@ impl Default for SettingsDialog {
             lua_code: String::new(),
             lua_error: None,
             open_lua_editor: false,
+            unblocked: false,
             #[cfg(windows)]
             monitors: Vec::new(),
         }
@@ -230,6 +234,40 @@ impl SettingsDialog {
                 .color(theme::TEXT_MUTED)
                 .size(11.5),
         );
+
+        self.show_blocked_files(ui);
+    }
+
+    /// Files kadr skips because they crashed it. Unblocking takes effect right
+    /// away, without Save.
+    fn show_blocked_files(&mut self, ui: &mut Ui) {
+        let blocked = crate::blocklist::blocked();
+        if blocked.is_empty() {
+            return;
+        }
+
+        ui.add_space(12.0);
+        widgets::section_label(ui, "Blocked files");
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("These crashed kadr, so it skips them.")
+                .color(theme::TEXT_MUTED)
+                .size(11.5),
+        );
+        ui.add_space(4.0);
+        for path in &blocked {
+            ui.horizontal(|ui| {
+                if ui.button("Unblock").clicked() {
+                    crate::blocklist::unblock(path);
+                    self.unblocked = true;
+                }
+                ui.label(path.to_string_lossy().into_owned());
+            });
+        }
+        if blocked.len() > 1 && ui.button("Unblock all").clicked() {
+            crate::blocklist::unblock_all();
+            self.unblocked = true;
+        }
     }
 
     /// Windows lets kadr move its own window onto the chosen monitor.
