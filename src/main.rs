@@ -44,6 +44,11 @@ fn main() -> Result<()> {
         }
         _ => {}
     }
+    // before install(), which reports and clears what the last run left behind
+    if std::env::args().any(|a| a == "--version" || a == "-V") {
+        println!("kadr {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     crash::install();
     if std::env::args().nth(1).as_deref() == Some("--crash-test") {
         let kind = std::env::args().nth(2).unwrap_or_default();
@@ -66,12 +71,6 @@ fn main() -> Result<()> {
 
     if std::env::var("KADR_LOG").is_ok() {
         env_logger::init();
-    }
-
-    if std::env::args().any(|a| a == "--version" || a == "-V") {
-        println!("kadr {}", env!("CARGO_PKG_VERSION"));
-        crash::mark_normal_exit();
-        return Ok(());
     }
 
     let open_path = std::env::args()
