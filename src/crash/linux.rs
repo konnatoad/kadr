@@ -23,7 +23,7 @@ use std::ffi::{CStr, CString, c_int, c_void};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::OnceLock;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicI64, Ordering};
 
 /// The handler's facts, left in the state dir until a report is made from them.
 const PENDING: &str = "crash-pending.txt";
@@ -48,6 +48,9 @@ const ABORT_HEADLINE: &str =
 
 /// `crash-pending.txt` as a C string, made at install time because the handler can't allocate.
 static PENDING_PATH: OnceLock<CString> = OnceLock::new();
+
+/// The thread the handler first ran on, 0 until a signal arrives.
+static FIRST_CRASHED: AtomicI64 = AtomicI64::new(0);
 
 static EXE_NAME: OnceLock<String> = OnceLock::new();
 
@@ -80,8 +83,9 @@ fn arm() {
         unsafe {
             let mut action: libc::sigaction = std::mem::zeroed();
             action.sa_sigaction = handler as libc::sighandler_t;
-            // RESETHAND: a second crash inside the handler takes the default way out
-            action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK | libc::SA_RESETHAND;
+            // no SA_RESETHAND: it would let a second thread's crash kill the
+            // process while the first one is still writing the report
+            action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
             libc::sigemptyset(&mut action.sa_mask);
             libc::sigaction(signal, &action, std::ptr::null_mut());
         }
@@ -183,8 +187,19 @@ impl Drop for AltStack {
 /// Everything in here is async-signal-safe: plain syscalls, the already-loaded
 /// unwinder, and text formatted into a stack buffer.
 extern "C" fn on_signal(signal: c_int, info: *mut libc::siginfo_t, context: *mut c_void) {
-    // the first crash reports; a second one (another thread, or this handler
-    // failing) takes the default way out without a second report
+    // SAFETY: gettid has no preconditions
+    let thread = i64::from(unsafe { libc::syscall(libc::SYS_gettid) } as i32);
+    if let Err(first) =
+        FIRST_CRASHED.compare_exchange(0, thread, Ordering::SeqCst, Ordering::SeqCst)
+        && first != thread
+    {
+        // another thread crashed first and ends the process when it's done
+        loop {
+            // SAFETY: pause is async-signal-safe
+            unsafe { libc::pause() };
+        }
+    }
+    // a second crash on the same thread (this handler failing) skips the report
     if !super::REPORTING.swap(true, Ordering::SeqCst)
         && let Some(pending) = PENDING_PATH.get()
     {
