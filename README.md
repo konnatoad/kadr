@@ -89,6 +89,8 @@ On Arch, `packaging/PKGBUILD` builds and installs kadr with its menu entry and i
 
 ```sh
 cd packaging && makepkg -si
+# beta, built from dev
+cd packaging && KADR_BRANCH=dev makepkg -si
 ```
 
 Elsewhere, copy `target/release/kadr` to `~/.local/bin/`, `packaging/kadr.desktop`

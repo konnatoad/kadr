@@ -2,6 +2,8 @@
 #
 # Builds kadr from the latest commit on main. From this folder:
 #   makepkg -si
+# or the beta, from dev:
+#   KADR_BRANCH=dev makepkg -si
 pkgname=kadr-git
 _pkgname=kadr
 pkgver=1.7.0_beta.1.r0.g0000000
@@ -20,7 +22,7 @@ conflicts=("$_pkgname")
 # gcc's LTO plugin can link, and cargo links without it; kadr's release
 # profile already does LTO on the Rust side
 options=('!lto')
-source=("git+$url.git")
+source=("git+$url.git#branch=${KADR_BRANCH:-main}")
 sha256sums=('SKIP')
 
 pkgver() {
