@@ -1588,7 +1588,7 @@ fn prune_reports() {
         .filter(|e| is_report(&e.file_name().to_string_lossy()))
         .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
         .collect();
-    reports.sort_by(|a, b| b.0.cmp(&a.0));
+    reports.sort_by_key(|report| std::cmp::Reverse(report.0));
     for (_, path) in reports.into_iter().skip(KEEP_REPORTS) {
         let _ = std::fs::remove_file(path.with_extension("sym.log"));
         let _ = std::fs::remove_file(path);
