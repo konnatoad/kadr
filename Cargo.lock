@@ -1551,7 +1551,7 @@ dependencies = [
 
 [[package]]
 name = "kadr"
-version = "1.7.0-beta.1"
+version = "1.7.0-beta.2"
 dependencies = [
  "anyhow",
  "eframe",
