@@ -18,7 +18,7 @@ eframe = { version = "0.38", default-features = false, features = [
   "glow",
   "persistence",
 ] }
-egui = "0.37"
+egui = "0.38"
 egui_extras = { version = "0.38", features = ["image"] }
 image = { version = "0.25", features = [
   "jpeg",

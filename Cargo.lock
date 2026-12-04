@@ -1526,7 +1526,7 @@ version = "1.6.0"
 dependencies = [
  "anyhow",
  "eframe",
- "egui 0.37.0",
+ "egui 0.38.0",
  "egui_extras",
  "env_logger",
  "image",
