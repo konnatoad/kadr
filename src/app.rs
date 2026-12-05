@@ -387,10 +387,11 @@ impl KadrApp {
         }
 
         let path = self.entries[index].path.clone();
+        // fresh slot per preload, so a stale in-flight thread can't overwrite a newer result
+        self.preload_loading = Arc::default();
         let slot = Arc::clone(&self.preload_loading);
         let expected = index;
 
-        *slot.lock().unwrap() = None;
         self.preload_index = Some(index);
         self.preload_texture = None;
 
@@ -1149,17 +1150,13 @@ impl eframe::App for KadrApp {
                     self.video_ctx = None;
                     self.video_texture = None;
 
-                    if self.preload_index == Some(next) && self.preload_texture.is_some() {
-                        if let Some(tex) = self.preload_texture.take() {
-                            // Preload finished — use it immediately, no wait.
-                            self.current_texture = Some(tex);
-                        } else {
-                            // Preload still in flight — swap its slot to the main
-                            // slot so the arriving result is picked up normally.
-                            *self.loading.lock().unwrap() =
-                                self.preload_loading.lock().unwrap().take();
-                        }
-                        self.preload_index = None;
+                    // cleared first: start_preload returns early for videos
+                    if self.preload_index.take() == Some(next)
+                        && let Some(tex) = self.preload_texture.take()
+                    {
+                        self.current_texture = Some(tex);
+                        self.mark_showing(next, &ctx);
+                        self.start_preload((next + 1) % self.entries.len());
                     } else {
                         self.load_current_image();
                     }
