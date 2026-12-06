@@ -13,7 +13,7 @@ libheif = []
 libraw-native = []
 
 [dependencies]
-eframe = { version = "0.37", default-features = false, features = [
+eframe = { version = "0.38", default-features = false, features = [
   "clipboard",
   "default_fonts",
   "glow",
@@ -21,9 +21,16 @@ eframe = { version = "0.37", default-features = false, features = [
   "wayland",
   "x11",
 ] }
-egui = "0.37"
-egui_extras = { version = "0.37", features = ["image"] }
-image = { version = "0.25", features = ["jpeg", "png", "gif", "webp", "bmp", "tiff"] }
+egui = "0.38"
+egui_extras = { version = "0.38", features = ["image"] }
+image = { version = "0.25", features = [
+  "jpeg",
+  "png",
+  "gif",
+  "webp",
+  "bmp",
+  "tiff",
+] }
 mozjpeg = "0.10"
 rawloader = "0.37"
 serde = { version = "1", features = ["derive"] }

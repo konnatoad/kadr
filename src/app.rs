@@ -1986,7 +1986,8 @@ fn apply_theme(ctx: &egui::Context) {
 }
 
 fn make_thumbnail(img: &ColorImage, max_size: usize) -> ColorImage {
-    let [w, h] = img.size;
+    let [w, h] = img.size();
+    let src = img.pixels();
     let scale = (max_size as f32 / w.max(h) as f32).min(1.0);
     let nw = ((w as f32 * scale) as usize).max(1);
     let nh = ((h as f32 * scale) as usize).max(1);
@@ -1996,12 +1997,8 @@ fn make_thumbnail(img: &ColorImage, max_size: usize) -> ColorImage {
         for x in 0..nw {
             let sx = (x * w / nw).min(w - 1);
             let sy = (y * h / nh).min(h - 1);
-            pixels.push(img.pixels[sy * w + sx]);
+            pixels.push(src[sy * w + sx]);
         }
     }
-    ColorImage {
-        size: [nw, nh],
-        pixels,
-        source_size: egui::Vec2::new(w as f32, h as f32),
-    }
+    ColorImage::new([nw, nh], pixels)
 }
