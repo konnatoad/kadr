@@ -700,7 +700,7 @@ impl KadrApp {
         let image_size = self
             .current_texture
             .as_ref()
-            .map(|t| Vec2::new(t.size()[0] as f32, t.size()[1] as f32))
+            .map(|t| Vec2::new(t.resolution()[0] as f32, t.resolution()[1] as f32))
             .unwrap_or(Vec2::splat(1.0));
         // fit_mode always fits to viewport, so overflowing is only possible in manual zoom
         let overflowing = !self.viewer_state.fit_mode
@@ -1137,7 +1137,7 @@ impl eframe::App for KadrApp {
                 self.prev_image_size = self
                     .prev_texture
                     .as_ref()
-                    .map(|t| Vec2::new(t.size()[0] as f32, t.size()[1] as f32))
+                    .map(|t| Vec2::new(t.resolution()[0] as f32, t.resolution()[1] as f32))
                     .unwrap_or(Vec2::ZERO);
                 self.transition_t = 0.0;
 
@@ -1164,7 +1164,7 @@ impl eframe::App for KadrApp {
                     // on_advance: let Lua set initial zoom/pan for the incoming image.
                     let vp = ctx.viewport_rect().size();
                     let fit_scale = self.current_texture.as_ref().map_or(1.0, |tex| {
-                        let sz = Vec2::new(tex.size()[0] as f32, tex.size()[1] as f32);
+                        let sz = Vec2::new(tex.resolution()[0] as f32, tex.resolution()[1] as f32);
                         (vp.x / sz.x).min(vp.y / sz.y).min(1.0) as f64
                     });
                     let advance_cmd = self.lua_script.as_ref().and_then(|lua| {
@@ -1187,7 +1187,7 @@ impl eframe::App for KadrApp {
                         if let Some(v) = cmd.zoom_target
                             && let Some(tex) = &self.current_texture
                         {
-                            let sz = Vec2::new(tex.size()[0] as f32, tex.size()[1] as f32);
+                            let sz = Vec2::new(tex.resolution()[0] as f32, tex.resolution()[1] as f32);
                             self.viewer_state.apply_lua_zoom(v, sz, vp);
                         }
                         apply_lua_cmd(&mut self.viewer_state, &cmd);
@@ -1217,7 +1217,7 @@ impl eframe::App for KadrApp {
         if self.slideshow.active && !self.entries.is_empty() {
             let vp = ctx.viewport_rect().size();
             let fit_scale = self.current_texture.as_ref().map_or(1.0, |tex| {
-                let sz = Vec2::new(tex.size()[0] as f32, tex.size()[1] as f32);
+                let sz = Vec2::new(tex.resolution()[0] as f32, tex.resolution()[1] as f32);
                 (vp.x / sz.x).min(vp.y / sz.y).min(1.0) as f64
             });
             let interval_cmd = self.lua_script.as_ref().and_then(|lua| {
@@ -1237,7 +1237,7 @@ impl eframe::App for KadrApp {
                 if let Some(v) = cmd.zoom_target
                     && let Some(tex) = &self.current_texture
                 {
-                    let sz = Vec2::new(tex.size()[0] as f32, tex.size()[1] as f32);
+                    let sz = Vec2::new(tex.resolution()[0] as f32, tex.resolution()[1] as f32);
                     self.viewer_state.apply_lua_zoom(v, sz, vp);
                 }
                 apply_lua_cmd(&mut self.viewer_state, &cmd);
@@ -1326,7 +1326,7 @@ impl eframe::App for KadrApp {
                 && self.entries[self.current_index].media_type == MediaType::Video;
             if !is_video {
                 let (tex, size) = if let Some(t) = self.current_texture.clone() {
-                    let s = Vec2::new(t.size()[0] as f32, t.size()[1] as f32);
+                    let s = Vec2::new(t.resolution()[0] as f32, t.resolution()[1] as f32);
                     (t, s)
                 } else if let Some(t) = self.prev_texture.clone() {
                     (t, self.prev_image_size)
@@ -1530,8 +1530,8 @@ impl eframe::App for KadrApp {
                     let avail = ui.available_rect_before_wrap();
 
                     if let Some(tex) = &self.video_texture {
-                        let tw = tex.size()[0] as f32;
-                        let th = tex.size()[1] as f32;
+                        let tw = tex.resolution()[0] as f32;
+                        let th = tex.resolution()[1] as f32;
                         if tw > 0.0 && th > 0.0 {
                             // Letterbox: scale to fit, preserve aspect ratio
                             let scale = (avail.width() / tw).min(avail.height() / th);
@@ -1590,7 +1590,7 @@ impl eframe::App for KadrApp {
                 // Determine what to display: current (possibly fading in), prev (held while
                 // current loads), or a spinner if nothing is available yet.
                 let (tex, size) = if let Some(t) = self.current_texture.clone() {
-                    let s = Vec2::new(t.size()[0] as f32, t.size()[1] as f32);
+                    let s = Vec2::new(t.resolution()[0] as f32, t.resolution()[1] as f32);
                     (Some(t), s)
                 } else if let Some(t) = self.prev_texture.clone() {
                     // New image still loading — keep showing prev at full opacity.
@@ -1986,7 +1986,7 @@ fn apply_theme(ctx: &egui::Context) {
 }
 
 fn make_thumbnail(img: &ColorImage, max_size: usize) -> ColorImage {
-    let [w, h] = img.size();
+    let [w, h] = img.resolution();
     let src = img.pixels();
     let scale = (max_size as f32 / w.max(h) as f32).min(1.0);
     let nw = ((w as f32 * scale) as usize).max(1);
