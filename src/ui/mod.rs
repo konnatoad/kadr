@@ -1,4 +1,5 @@
 pub mod combine_dialog;
+pub mod crash_report;
 pub mod folders_dialog;
 pub mod loading_overlay;
 pub mod lua_editor;
