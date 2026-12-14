@@ -112,7 +112,7 @@ impl ViewerState {
         if image_size.x <= 0.0 || image_size.y <= 0.0 { return; }
         let fit_scale = (viewport.x / image_size.x).min(viewport.y / image_size.y).min(1.0);
         let new_zoom = (fit_scale * target).clamp(0.05, 32.0);
-        if (self.zoom - new_zoom).abs() > 0.0005 {
+        if (self.zoom - new_zoom).abs() > 1e-6 {
             self.fit_mode = false;
             self.zoom = new_zoom;
         }

@@ -109,7 +109,7 @@ impl FoldersDialog {
                 ui.add_space(20.0);
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if open_button(ui, !self.paths.is_empty()) {
+                        if open_button(ui, "Open", !self.paths.is_empty()) {
                             action = FoldersAction::Open(self.paths.clone());
                         }
                         ui.add_space(16.0);
@@ -124,7 +124,7 @@ impl FoldersDialog {
     }
 }
 
-fn mono(size: f32) -> egui::FontId {
+pub(super) fn mono(size: f32) -> egui::FontId {
     egui::FontId::monospace(size)
 }
 
@@ -144,7 +144,7 @@ fn remove_glyph(ui: &mut egui::Ui) -> bool {
     resp.clicked()
 }
 
-fn plain_action(ui: &mut egui::Ui, label: &str, base: Color32) -> bool {
+pub(super) fn plain_action(ui: &mut egui::Ui, label: &str, base: Color32) -> bool {
     let font = mono(12.5);
     let size = ui
         .painter()
@@ -160,10 +160,9 @@ fn plain_action(ui: &mut egui::Ui, label: &str, base: Color32) -> bool {
     resp.clicked()
 }
 
-fn open_button(ui: &mut egui::Ui, enabled: bool) -> bool {
+pub(super) fn open_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> bool {
     let mut clicked = false;
     ui.add_enabled_ui(enabled, |ui| {
-        let label = "Open";
         let font = mono(12.5);
         let text_size = ui
             .painter()

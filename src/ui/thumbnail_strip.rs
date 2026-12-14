@@ -104,7 +104,7 @@ impl ThumbnailStrip {
                             let inner = rect.shrink(4.0);
                             if let Some(tex) = entry.texture {
                                 // Letterbox: maintain aspect ratio
-                                let [tw, th] = tex.size();
+                                let [tw, th] = tex.resolution();
                                 let tw = tw as f32;
                                 let th = th as f32;
                                 let scale = (inner.width() / tw).min(inner.height() / th);

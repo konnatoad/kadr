@@ -1,5 +1,6 @@
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -21,6 +22,7 @@ use crate::slideshow::engine::{SlideshowEngine, TickResult};
 use crate::slideshow::lua_script::LuaSlideshowScript;
 use crate::slideshow::lua_script::SlideContext;
 use crate::ui::combine_dialog::{CombineAction, CombineDialog};
+use crate::ui::crash_report::CrashReportDialog;
 use crate::ui::folders_dialog::{FoldersAction, FoldersDialog};
 use crate::ui::lua_editor::{LuaEditor, LuaEditorAction};
 use crate::ui::settings_dialog::{SettingsAction, SettingsDialog};
@@ -41,7 +43,18 @@ const THUMB_CACHE_LIMIT: usize = 200;
 const THUMB_PANEL_MARGIN_TOP: f32 = 8.0;
 const THUMB_PANEL_MARGIN_BOTTOM: f32 = 10.0;
 
+#[derive(Clone, Copy)]
+enum PickKind {
+    File,
+    CombineSources,
+    CombineDest,
+    AddFolders,
+}
+
 pub struct KadrApp {
+    // file dialog running off the UI thread, so the window keeps answering
+    // the compositor's ping while it's open
+    pending_pick: Option<(PickKind, Receiver<Vec<PathBuf>>)>,
     config: AppConfig,
     entries: Vec<MediaEntry>,
     current_index: usize,
@@ -59,6 +72,11 @@ pub struct KadrApp {
     folder_load_total: Arc<AtomicUsize>,
     folder_load_cancel: Arc<AtomicBool>,
     folder_loading: bool,
+    crash_report: CrashReportDialog,
+    noted_state: [bool; 5],
+    /// Held from handing an image to the GPU until the next frame, so a file
+    /// that crashes the upload is blamed for it. With the frame it was set in.
+    showing: Vec<(u64, crate::crash::Breadcrumb)>,
     settings_dialog: SettingsDialog,
     lua_editor: LuaEditor,
     loading: Arc<Mutex<Option<LoadResult>>>,
@@ -117,6 +135,8 @@ struct FolderLoadResult {
     folders: Vec<PathBuf>,
     start_file: Option<PathBuf>,
     cancelled: bool,
+    /// Files left out because they crashed kadr before.
+    skipped: usize,
 }
 
 impl KadrApp {
@@ -139,6 +159,7 @@ impl KadrApp {
             slideshow: SlideshowEngine::new(&config.slideshow),
             lua_script: LuaSlideshowScript::from_str(&config.slideshow.lua_script).ok(),
             fullscreen: false,
+            pending_pick: None,
             combine_dialog: CombineDialog::default(),
             combine_result_rx: Arc::new(Mutex::new(None)),
             folders_dialog: FoldersDialog::default(),
@@ -147,6 +168,9 @@ impl KadrApp {
             folder_load_total: Arc::new(AtomicUsize::new(0)),
             folder_load_cancel: Arc::new(AtomicBool::new(false)),
             folder_loading: false,
+            crash_report: CrashReportDialog::new(crate::crash::take_pending_report()),
+            noted_state: [false; 5],
+            showing: Vec::new(),
             settings_dialog: SettingsDialog {
                 show_thumbnails: config.show_thumbnails,
                 scan_subfolders: config.scan_subfolders,
@@ -214,8 +238,17 @@ impl KadrApp {
 
     fn open_paths(&mut self, paths: Vec<PathBuf>) {
         if self.folder_loading {
+            crate::crash::note("open ignored: a folder is still loading");
             return;
         }
+        crate::crash::note(format!(
+            "open {} path(s), first: {}",
+            paths.len(),
+            paths
+                .first()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default()
+        ));
 
         self.folder_load_progress.store(0, Ordering::Relaxed);
         self.folder_load_total.store(0, Ordering::Relaxed);
@@ -237,7 +270,8 @@ impl KadrApp {
 
         thread::spawn(move || {
             crate::crash::guard_thread_stack();
-            let _crumb = crate::crash::Breadcrumb::new(format!("opening {} folder(s)", paths.len()));
+            let _crumb =
+                crate::crash::Breadcrumb::new(format!("opening {} folder(s)", paths.len()));
 
             let mut start_file: Option<PathBuf> = None;
             let mut folders: Vec<PathBuf> = Vec::new();
@@ -258,6 +292,7 @@ impl KadrApp {
                         folders: Vec::new(),
                         start_file: None,
                         cancelled: true,
+                        skipped: 0,
                     });
                     ctx.request_repaint();
                     return;
@@ -275,6 +310,7 @@ impl KadrApp {
                         folders: Vec::new(),
                         start_file: None,
                         cancelled: true,
+                        skipped: 0,
                     });
                     ctx.request_repaint();
                     return;
@@ -287,6 +323,9 @@ impl KadrApp {
 
             entries.sort_by(|a, b| a.path.cmp(&b.path));
             entries.dedup_by(|a, b| a.path == b.path);
+            let found = entries.len();
+            entries.retain(|e| !crate::blocklist::is_blocked(&e.path));
+            let skipped = found - entries.len();
             sort_entries(&mut entries, &sort_mode);
 
             *result_slot.lock().unwrap() = Some(FolderLoadResult {
@@ -294,6 +333,7 @@ impl KadrApp {
                 folders,
                 start_file,
                 cancelled: false,
+                skipped,
             });
             ctx.request_repaint();
         });
@@ -341,18 +381,23 @@ impl KadrApp {
         if self.entries[index].media_type == MediaType::Video {
             return;
         }
+        // a suspect is only decoded when it's actually opened
+        if crate::blocklist::is_suspect(&self.entries[index].path) {
+            return;
+        }
 
         let path = self.entries[index].path.clone();
+        // fresh slot per preload, so a stale in-flight thread can't overwrite a newer result
+        self.preload_loading = Arc::default();
         let slot = Arc::clone(&self.preload_loading);
         let expected = index;
 
-        *slot.lock().unwrap() = None;
         self.preload_index = Some(index);
         self.preload_texture = None;
 
         thread::spawn(move || {
             crate::crash::guard_thread_stack();
-            let _crumb = crate::crash::Breadcrumb::new(format!("preloading {}", path.display()));
+            let _crumb = crate::crash::Breadcrumb::file("preloading", &path);
             if let Ok(img) = LoadedImage::load(&path) {
                 let result = LoadResult {
                     index: expected,
@@ -370,9 +415,10 @@ impl KadrApp {
             return;
         }
         let entry = &self.entries[self.current_index];
+        crate::crash::note(format!("show {}", entry.path.display()));
         if entry.media_type == MediaType::Video {
             let path = entry.path.clone();
-            let _crumb = crate::crash::Breadcrumb::new(format!("opening video {}", path.display()));
+            let _crumb = crate::crash::Breadcrumb::file("opening video", &path);
             match VideoContext::new(&path, self.egui_ctx.clone(), self.config.loop_videos) {
                 Ok(ctx) => {
                     ctx.set_volume(self.video_volume);
@@ -405,7 +451,7 @@ impl KadrApp {
             // If the process dies hard inside a decoder (an allocation abort on
             // a corrupt header, a stack overflow) neither the panic hook nor the
             // exception filter runs — this note on disk is what survives.
-            let _crumb = crate::crash::Breadcrumb::new(format!("opening {}", path.display()));
+            let _crumb = crate::crash::Breadcrumb::file("opening", &path);
 
             if is_jpeg {
                 // ── Single-pass JPEG load ─────────────────────────────────
@@ -489,7 +535,7 @@ impl KadrApp {
             return;
         }
         let entry = &self.entries[index];
-        if entry.media_type == MediaType::Video {
+        if entry.media_type == MediaType::Video || crate::blocklist::is_suspect(&entry.path) {
             return;
         }
         let path = entry.path.clone();
@@ -497,6 +543,7 @@ impl KadrApp {
         let egui_ctx = self.egui_ctx.clone();
         self.thumb_pending.insert(index);
         rayon::spawn(move || {
+            let _crumb = crate::crash::Breadcrumb::file("thumbnail", &path);
             let is_jpeg = matches!(
                 path.extension()
                     .and_then(|e| e.to_str())
@@ -547,6 +594,15 @@ impl KadrApp {
             .iter()
             .position(|e| e.path == current_path)
             .unwrap_or(0);
+    }
+
+    fn mark_showing(&mut self, index: usize, ctx: &egui::Context) {
+        if let Some(entry) = self.entries.get(index) {
+            let crumb = crate::crash::Breadcrumb::file("displaying", &entry.path);
+            self.showing.push((ctx.cumulative_frame_nr(), crumb));
+            // the next frame clears it, so make sure there is one
+            ctx.request_repaint();
+        }
     }
 
     fn set_status(&mut self, msg: impl Into<String>) {
@@ -644,7 +700,7 @@ impl KadrApp {
         let image_size = self
             .current_texture
             .as_ref()
-            .map(|t| Vec2::new(t.size()[0] as f32, t.size()[1] as f32))
+            .map(|t| Vec2::new(t.resolution()[0] as f32, t.resolution()[1] as f32))
             .unwrap_or(Vec2::splat(1.0));
         // fit_mode always fits to viewport, so overflowing is only possible in manual zoom
         let overflowing = !self.viewer_state.fit_mode
@@ -789,12 +845,13 @@ impl KadrApp {
             return;
         }
         let path = self.entries[self.current_index].path.clone();
+        crate::crash::note(format!("rotate {}", path.display()));
         let index = self.current_index;
         let result_slot = Arc::clone(&self.transform_result);
         let ctx = self.egui_ctx.clone();
         thread::spawn(move || {
             crate::crash::guard_thread_stack();
-            let _crumb = crate::crash::Breadcrumb::new(format!("rotating {}", path.display()));
+            let _crumb = crate::crash::Breadcrumb::file("rotating", &path);
             let res = LoadedImage::load(&path)
                 .and_then(|img| save_image(&apply_rotation(img.image, degrees), &path))
                 .map(|_| index)
@@ -809,12 +866,13 @@ impl KadrApp {
             return;
         }
         let path = self.entries[self.current_index].path.clone();
+        crate::crash::note(format!("flip {}", path.display()));
         let index = self.current_index;
         let result_slot = Arc::clone(&self.transform_result);
         let ctx = self.egui_ctx.clone();
         thread::spawn(move || {
             crate::crash::guard_thread_stack();
-            let _crumb = crate::crash::Breadcrumb::new(format!("flipping {}", path.display()));
+            let _crumb = crate::crash::Breadcrumb::file("flipping", &path);
             let res = LoadedImage::load(&path)
                 .and_then(|img| {
                     let flipped = if horizontal {
@@ -842,26 +900,109 @@ impl KadrApp {
     }
 
     fn pick_file(&mut self) {
-        if let Some(path) = rfd::FileDialog::new()
-            .add_filter(
-                "Images",
-                &[
-                    "jpg", "jpeg", "png", "gif", "webp", "bmp", "tiff", "tif", "avif", "heic",
-                    "cr2", "cr3", "nef", "arw", "dng", "orf", "rw2", "raf",
-                ],
-            )
-            .add_filter("Videos", &["mp4", "mkv", "avi", "mov", "wmv", "webm"])
-            .add_filter("All media", &["*"])
-            .pick_file()
-        {
-            self.open_paths(vec![path]);
+        self.start_pick(PickKind::File);
+    }
+
+    fn start_pick(&mut self, kind: PickKind) {
+        if self.pending_pick.is_some() {
+            return;
+        }
+        crate::crash::note("file dialog opened");
+        let (tx, rx) = channel();
+        let run = move || {
+            crate::crash::com_check("before file dialog");
+            let picked = match kind {
+                PickKind::File => rfd::FileDialog::new()
+                    .add_filter(
+                        "Images",
+                        &[
+                            "jpg", "jpeg", "png", "gif", "webp", "bmp", "tiff", "tif", "avif",
+                            "heic", "cr2", "cr3", "nef", "arw", "dng", "orf", "rw2", "raf",
+                        ],
+                    )
+                    .add_filter("Videos", &["mp4", "mkv", "avi", "mov", "wmv", "webm"])
+                    .add_filter("All media", &["*"])
+                    .pick_file()
+                    .map(|p| vec![p]),
+                PickKind::CombineDest => rfd::FileDialog::new().pick_folder().map(|p| vec![p]),
+                PickKind::CombineSources | PickKind::AddFolders => {
+                    rfd::FileDialog::new().pick_folders()
+                }
+            };
+            crate::crash::com_check("after file dialog");
+            let _ = tx.send(picked.unwrap_or_default());
+        };
+        // shortcut: Windows keeps the blocking dialog on the UI thread (COM
+        // apartment), move it off too once that's tested there
+        if cfg!(target_os = "linux") {
+            thread::spawn(run);
+        } else {
+            run();
+        }
+        self.pending_pick = Some((kind, rx));
+    }
+
+    fn note_state_changes(&mut self) {
+        let now = [
+            self.fullscreen,
+            self.slideshow.active,
+            self.settings_dialog.open,
+            self.combine_dialog.open,
+            self.folders_dialog.open,
+        ];
+        let names = [
+            "fullscreen",
+            "slideshow",
+            "settings dialog",
+            "combine dialog",
+            "folders dialog",
+        ];
+        for ((name, new), old) in names.iter().zip(now).zip(self.noted_state) {
+            if new != old {
+                crate::crash::note(format!("{name} {}", if new { "on" } else { "off" }));
+            }
+        }
+        self.noted_state = now;
+    }
+
+    fn poll_pick(&mut self, ctx: &egui::Context) {
+        let Some((kind, rx)) = &self.pending_pick else {
+            return;
+        };
+        let Ok(paths) = rx.try_recv() else {
+            // a dead sender means the dialog thread died, drop it
+            if matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)) {
+                self.pending_pick = None;
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            return;
+        };
+        let kind = *kind;
+        self.pending_pick = None;
+        if paths.is_empty() {
+            return;
+        }
+        match kind {
+            PickKind::File => self.open_paths(paths),
+            PickKind::CombineSources => self.combine_dialog.source_paths.extend(paths),
+            PickKind::CombineDest => self.combine_dialog.dest_parent = paths.into_iter().next(),
+            PickKind::AddFolders => self.folders_dialog.paths.extend(paths),
         }
     }
 }
 
 impl eframe::App for KadrApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        crate::crash::com_check("frame start");
         let ctx = ui.ctx().clone();
+        // whatever an earlier frame uploaded made it to the screen
+        let frame = ctx.cumulative_frame_nr();
+        self.showing.retain(|(set_in, _)| *set_in >= frame);
+        if crate::crash::ui_test_tick() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        }
+        self.note_state_changes();
+        self.poll_pick(&ctx);
 
         // Force window onto the preferred monitor using physical-pixel SetWindowPos.
         // This runs once on the first frame, after Windows has had its chance to
@@ -926,6 +1067,7 @@ impl eframe::App for KadrApp {
                 let tex =
                     ctx.load_texture("current_image", color_img, egui::TextureOptions::LINEAR);
                 self.current_texture = Some(tex);
+                self.mark_showing(self.current_index, &ctx);
                 // Immediately start preloading the next image (always,
                 // not just during slideshows — makes manual navigation instant too).
                 if !self.entries.is_empty() {
@@ -946,6 +1088,7 @@ impl eframe::App for KadrApp {
         {
             let tex = ctx.load_texture("preload_image", color_img, egui::TextureOptions::LINEAR);
             self.preload_texture = Some(tex);
+            self.mark_showing(result.index, &ctx);
         }
 
         // Poll background rotate/flip result
@@ -994,7 +1137,7 @@ impl eframe::App for KadrApp {
                 self.prev_image_size = self
                     .prev_texture
                     .as_ref()
-                    .map(|t| Vec2::new(t.size()[0] as f32, t.size()[1] as f32))
+                    .map(|t| Vec2::new(t.resolution()[0] as f32, t.resolution()[1] as f32))
                     .unwrap_or(Vec2::ZERO);
                 self.transition_t = 0.0;
 
@@ -1007,17 +1150,13 @@ impl eframe::App for KadrApp {
                     self.video_ctx = None;
                     self.video_texture = None;
 
-                    if self.preload_index == Some(next) && self.preload_texture.is_some() {
-                        if let Some(tex) = self.preload_texture.take() {
-                            // Preload finished — use it immediately, no wait.
-                            self.current_texture = Some(tex);
-                        } else {
-                            // Preload still in flight — swap its slot to the main
-                            // slot so the arriving result is picked up normally.
-                            *self.loading.lock().unwrap() =
-                                self.preload_loading.lock().unwrap().take();
-                        }
-                        self.preload_index = None;
+                    // cleared first: start_preload returns early for videos
+                    if self.preload_index.take() == Some(next)
+                        && let Some(tex) = self.preload_texture.take()
+                    {
+                        self.current_texture = Some(tex);
+                        self.mark_showing(next, &ctx);
+                        self.start_preload((next + 1) % self.entries.len());
                     } else {
                         self.load_current_image();
                     }
@@ -1025,7 +1164,7 @@ impl eframe::App for KadrApp {
                     // on_advance: let Lua set initial zoom/pan for the incoming image.
                     let vp = ctx.viewport_rect().size();
                     let fit_scale = self.current_texture.as_ref().map_or(1.0, |tex| {
-                        let sz = Vec2::new(tex.size()[0] as f32, tex.size()[1] as f32);
+                        let sz = Vec2::new(tex.resolution()[0] as f32, tex.resolution()[1] as f32);
                         (vp.x / sz.x).min(vp.y / sz.y).min(1.0) as f64
                     });
                     let advance_cmd = self.lua_script.as_ref().and_then(|lua| {
@@ -1048,7 +1187,7 @@ impl eframe::App for KadrApp {
                         if let Some(v) = cmd.zoom_target
                             && let Some(tex) = &self.current_texture
                         {
-                            let sz = Vec2::new(tex.size()[0] as f32, tex.size()[1] as f32);
+                            let sz = Vec2::new(tex.resolution()[0] as f32, tex.resolution()[1] as f32);
                             self.viewer_state.apply_lua_zoom(v, sz, vp);
                         }
                         apply_lua_cmd(&mut self.viewer_state, &cmd);
@@ -1078,7 +1217,7 @@ impl eframe::App for KadrApp {
         if self.slideshow.active && !self.entries.is_empty() {
             let vp = ctx.viewport_rect().size();
             let fit_scale = self.current_texture.as_ref().map_or(1.0, |tex| {
-                let sz = Vec2::new(tex.size()[0] as f32, tex.size()[1] as f32);
+                let sz = Vec2::new(tex.resolution()[0] as f32, tex.resolution()[1] as f32);
                 (vp.x / sz.x).min(vp.y / sz.y).min(1.0) as f64
             });
             let interval_cmd = self.lua_script.as_ref().and_then(|lua| {
@@ -1098,7 +1237,7 @@ impl eframe::App for KadrApp {
                 if let Some(v) = cmd.zoom_target
                     && let Some(tex) = &self.current_texture
                 {
-                    let sz = Vec2::new(tex.size()[0] as f32, tex.size()[1] as f32);
+                    let sz = Vec2::new(tex.resolution()[0] as f32, tex.resolution()[1] as f32);
                     self.viewer_state.apply_lua_zoom(v, sz, vp);
                 }
                 apply_lua_cmd(&mut self.viewer_state, &cmd);
@@ -1107,9 +1246,16 @@ impl eframe::App for KadrApp {
         }
 
         // Keyboard
-        if !self.settings_dialog.open && !self.combine_dialog.open && !self.folder_loading {
+        if !self.settings_dialog.open
+            && !self.combine_dialog.open
+            && !self.folder_loading
+            && !self.crash_report.is_open()
+        {
             self.handle_keyboard(&ctx);
+            self.note_state_changes();
         }
+
+        self.crash_report.show(&ctx);
 
         // Drag-and-drop
         let dropped: Vec<PathBuf> = ctx.input(|i| {
@@ -1124,9 +1270,18 @@ impl eframe::App for KadrApp {
         }
 
         if self.folder_loading {
-            let finished = self.folder_load.lock().ok().and_then(|mut slot| slot.take());
+            let finished = self
+                .folder_load
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take());
             if let Some(result) = finished {
                 self.folder_loading = false;
+                crate::crash::note(if result.cancelled {
+                    String::from("folder load cancelled")
+                } else {
+                    format!("folder load done: {} files", result.entries.len())
+                });
                 if !result.cancelled {
                     self.entries = result.entries;
                     self.current_index = result
@@ -1142,6 +1297,12 @@ impl eframe::App for KadrApp {
                     self.video_texture = None;
                     self.config.last_paths = result.folders;
                     self.load_current_image();
+                    if result.skipped > 0 {
+                        self.set_error_status(format!(
+                            "Skipped {} file(s) that crashed kadr (see Settings)",
+                            result.skipped
+                        ));
+                    }
                 }
             } else {
                 let done = self.folder_load_progress.load(Ordering::Relaxed);
@@ -1165,7 +1326,7 @@ impl eframe::App for KadrApp {
                 && self.entries[self.current_index].media_type == MediaType::Video;
             if !is_video {
                 let (tex, size) = if let Some(t) = self.current_texture.clone() {
-                    let s = Vec2::new(t.size()[0] as f32, t.size()[1] as f32);
+                    let s = Vec2::new(t.resolution()[0] as f32, t.resolution()[1] as f32);
                     (t, s)
                 } else if let Some(t) = self.prev_texture.clone() {
                     (t, self.prev_image_size)
@@ -1369,8 +1530,8 @@ impl eframe::App for KadrApp {
                     let avail = ui.available_rect_before_wrap();
 
                     if let Some(tex) = &self.video_texture {
-                        let tw = tex.size()[0] as f32;
-                        let th = tex.size()[1] as f32;
+                        let tw = tex.resolution()[0] as f32;
+                        let th = tex.resolution()[1] as f32;
                         if tw > 0.0 && th > 0.0 {
                             // Letterbox: scale to fit, preserve aspect ratio
                             let scale = (avail.width() / tw).min(avail.height() / th);
@@ -1429,7 +1590,7 @@ impl eframe::App for KadrApp {
                 // Determine what to display: current (possibly fading in), prev (held while
                 // current loads), or a spinner if nothing is available yet.
                 let (tex, size) = if let Some(t) = self.current_texture.clone() {
-                    let s = Vec2::new(t.size()[0] as f32, t.size()[1] as f32);
+                    let s = Vec2::new(t.resolution()[0] as f32, t.resolution()[1] as f32);
                     (Some(t), s)
                 } else if let Some(t) = self.prev_texture.clone() {
                     // New image still loading — keep showing prev at full opacity.
@@ -1483,7 +1644,7 @@ impl eframe::App for KadrApp {
                 {
                     let painter = ctx.layer_painter(egui::LayerId::new(
                         egui::Order::Foreground,
-                        egui::Id::new("overlay"),
+                        egui::Id::unique("overlay"),
                     ));
                     let font_id = egui::FontId::proportional(13.0);
                     // Approximate pill width (avg ~7px per char at 13pt)
@@ -1522,7 +1683,7 @@ impl eframe::App for KadrApp {
                         };
                         ctx.layer_painter(egui::LayerId::new(
                             egui::Order::Foreground,
-                            egui::Id::new("status_overlay"),
+                            egui::Id::unique("status_overlay"),
                         ))
                         .text(
                             egui::pos2(24.0, screen.bottom() - thumb_offset - 20.0),
@@ -1565,16 +1726,13 @@ impl eframe::App for KadrApp {
         let combine_action = self.combine_dialog.show(&ctx);
         match combine_action {
             CombineAction::PickSources => {
-                if let Some(paths) = rfd::FileDialog::new().pick_folders() {
-                    self.combine_dialog.source_paths.extend(paths);
-                }
+                self.start_pick(PickKind::CombineSources);
             }
             CombineAction::PickDest => {
-                if let Some(path) = rfd::FileDialog::new().pick_folder() {
-                    self.combine_dialog.dest_parent = Some(path);
-                }
+                self.start_pick(PickKind::CombineDest);
             }
             CombineAction::Run { sources, dest } => {
+                crate::crash::note(format!("combine {} folder(s)", sources.len()));
                 let total = count_images(&sources);
                 self.combine_dialog.total = total;
                 self.combine_dialog.progress = Arc::new(AtomicUsize::new(0));
@@ -1602,9 +1760,7 @@ impl eframe::App for KadrApp {
 
         match self.folders_dialog.show(&ctx) {
             FoldersAction::AddFolders => {
-                if let Some(paths) = rfd::FileDialog::new().pick_folders() {
-                    self.folders_dialog.paths.extend(paths);
-                }
+                self.start_pick(PickKind::AddFolders);
             }
             FoldersAction::Open(paths) => {
                 self.folders_dialog.open = false;
@@ -1649,6 +1805,7 @@ impl eframe::App for KadrApp {
         let settings_action = self.settings_dialog.show(&ctx, &mut self.config.keybinds);
         match settings_action {
             SettingsAction::Save | SettingsAction::Close => {
+                crate::crash::note("settings applied");
                 // Detect scan-related changes before overwriting config
                 let needs_rescan = self.settings_dialog.scan_subfolders
                     != self.config.scan_subfolders
@@ -1709,6 +1866,12 @@ impl eframe::App for KadrApp {
             }
             SettingsAction::None => {}
         }
+        // an unblocked file should show up again
+        if std::mem::take(&mut self.settings_dialog.unblocked) && !self.config.last_paths.is_empty()
+        {
+            self.open_paths(self.config.last_paths.clone());
+        }
+        crate::crash::com_check("frame end");
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -1823,7 +1986,8 @@ fn apply_theme(ctx: &egui::Context) {
 }
 
 fn make_thumbnail(img: &ColorImage, max_size: usize) -> ColorImage {
-    let [w, h] = img.size;
+    let [w, h] = img.resolution();
+    let src = img.pixels();
     let scale = (max_size as f32 / w.max(h) as f32).min(1.0);
     let nw = ((w as f32 * scale) as usize).max(1);
     let nh = ((h as f32 * scale) as usize).max(1);
@@ -1833,12 +1997,8 @@ fn make_thumbnail(img: &ColorImage, max_size: usize) -> ColorImage {
         for x in 0..nw {
             let sx = (x * w / nw).min(w - 1);
             let sy = (y * h / nh).min(h - 1);
-            pixels.push(img.pixels[sy * w + sx]);
+            pixels.push(src[sy * w + sx]);
         }
     }
-    ColorImage {
-        size: [nw, nh],
-        pixels,
-        source_size: egui::Vec2::new(w as f32, h as f32),
-    }
+    ColorImage::new([nw, nh], pixels)
 }
